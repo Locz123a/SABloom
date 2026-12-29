@@ -1,0 +1,348 @@
+name: Build SABloom
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tao ma nguon
+        run: |
+          cat > main.cpp <<'SABLOOM_EOF'
+          // SABloom - bloom hau ky cho GTA SA Android (AML). Khong dung offset cua game.
+          #include <mod/amlmod.h>
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/stat.h>
+
+          MYMOD(net.sabloom.gtasa, SABloom, 1.0, SABloom)
+
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "SABloom", __VA_ARGS__)
+
+          // ---------------- Cau hinh ----------------
+          struct Cfg {
+              float enabled = 1, threshold = 0.72f, knee = 0.15f, intensity = 0.8f,
+                    radius = 1.0f, passes = 3, downscale = 4, maskHud = 1, debug = 0;
+          } cfg;
+          static char iniPath[256];
+          static time_t iniTime = 0;
+
+          static void LoadCfg() {
+              struct stat st;
+              if (stat(iniPath, &st) != 0) {
+                  FILE* f = fopen(iniPath, "w");
+                  if (!f) return;
+                  fputs("; Sua va luu, game tu nap lai sau vai giay\n"
+                        "Enabled=1\nThreshold=0.72\nKnee=0.15\nIntensity=0.8\nRadius=1.0\n"
+                        "Passes=3\nDownscale=4\nMaskHUD=1\n; 1 = chi hien lop bloom\nDebug=0\n", f);
+                  fclose(f);
+                  return;
+              }
+              if (st.st_mtime == iniTime) return;
+              iniTime = st.st_mtime;
+              FILE* f = fopen(iniPath, "r");
+              if (!f) return;
+              struct { const char* k; float* v; float lo, hi; } t[] = {
+                  {"Enabled", &cfg.enabled, 0, 1},     {"Threshold", &cfg.threshold, 0, 1},
+                  {"Knee", &cfg.knee, 0.01f, 0.5f},    {"Intensity", &cfg.intensity, 0, 3},
+                  {"Radius", &cfg.radius, 0.5f, 3},    {"Passes", &cfg.passes, 1, 6},
+                  {"Downscale", &cfg.downscale, 2, 8}, {"MaskHUD", &cfg.maskHud, 0, 1},
+                  {"Debug", &cfg.debug, 0, 1}};
+              char line[128], key[32];
+              float val;
+              while (fgets(line, sizeof(line), f)) {
+                  if (sscanf(line, " %31[A-Za-z] = %f", key, &val) != 2) continue;
+                  for (auto& e : t)
+                      if (!strcmp(key, e.k)) *e.v = val < e.lo ? e.lo : (val > e.hi ? e.hi : val);
+              }
+              fclose(f);
+          }
+
+          // ---------------- Shader ----------------
+          static const char* VS =
+              "attribute vec2 aPos; varying vec2 vUv;\n"
+              "void main(){ vUv = aPos*0.5+0.5; gl_Position = vec4(aPos,0.0,1.0); }\n";
+
+          #define FS_HEAD "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n" \
+                          "#else\nprecision mediump float;\n#endif\n" \
+                          "varying vec2 vUv; uniform sampler2D uTex;\n"
+
+          // Loc vung sang + thu nho 4 mau, che radar (goc tren trai) va HUD (goc tren phai)
+          static const char* FS_BRIGHT = FS_HEAD
+              "uniform vec2 uTexel; uniform float uTh, uKnee, uMask;\n"
+              "void main(){\n"
+              " vec3 c = texture2D(uTex, vUv+uTexel*vec2(-1.0,-1.0)).rgb\n"
+              "        + texture2D(uTex, vUv+uTexel*vec2( 1.0,-1.0)).rgb\n"
+              "        + texture2D(uTex, vUv+uTexel*vec2(-1.0, 1.0)).rgb\n"
+              "        + texture2D(uTex, vUv+uTexel*vec2( 1.0, 1.0)).rgb;\n"
+              " c *= 0.25;\n"
+              " float br = max(c.r, max(c.g, c.b));\n"
+              " float s = clamp(br-uTh+uKnee, 0.0, 2.0*uKnee);\n"
+              " s = s*s/(4.0*uKnee);\n"
+              " float k = max(s, br-uTh)/max(br, 0.001);\n"
+              " bool hud = (vUv.x<0.20 && vUv.y>0.66) || (vUv.x>0.72 && vUv.y>0.74);\n"
+              " if (uMask>0.5 && hud) k = 0.0;\n"
+              " gl_FragColor = vec4(c*k, 1.0);\n"
+              "}\n";
+
+          static const char* FS_BLUR = FS_HEAD
+              "uniform vec2 uDir;\n"
+              "void main(){\n"
+              " vec3 c = texture2D(uTex, vUv).rgb*0.227027;\n"
+              " c += (texture2D(uTex, vUv+uDir*1.384615).rgb + texture2D(uTex, vUv-uDir*1.384615).rgb)*0.316216;\n"
+              " c += (texture2D(uTex, vUv+uDir*3.230769).rgb + texture2D(uTex, vUv-uDir*3.230769).rgb)*0.070270;\n"
+              " gl_FragColor = vec4(c, 1.0);\n"
+              "}\n";
+
+          static const char* FS_COMP = FS_HEAD
+              "uniform float uInt;\n"
+              "void main(){ gl_FragColor = vec4(min(texture2D(uTex, vUv).rgb*uInt, 1.0), 1.0); }\n";
+
+          // ---------------- Tai nguyen GL ----------------
+          static GLuint pBright, pBlur, pComp, tex[3], fbo[2];  // tex: scene, A, B
+          static int scrW, scrH, bw, bh, curDown;
+          static EGLContext ctx = EGL_NO_CONTEXT;
+          static bool failed, es3;
+
+          typedef void (*BindVaoFn)(GLuint);
+          typedef void (*BindSamplerFn)(GLuint, GLuint);
+          static BindVaoFn bindVao;
+          static BindSamplerFn bindSampler;
+
+          static GLuint Compile(GLenum type, const char* src) {
+              GLuint s = glCreateShader(type);
+              glShaderSource(s, 1, &src, nullptr);
+              glCompileShader(s);
+              GLint ok = 0;
+              glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+              if (!ok) {
+                  char log[512];
+                  glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+                  LOG("Loi shader: %s", log);
+                  failed = true;
+              }
+              return s;
+          }
+
+          static GLuint Link(const char* fs) {
+              GLuint p = glCreateProgram(), v = Compile(GL_VERTEX_SHADER, VS), f = Compile(GL_FRAGMENT_SHADER, fs);
+              glAttachShader(p, v);
+              glAttachShader(p, f);
+              glBindAttribLocation(p, 0, "aPos");
+              glLinkProgram(p);
+              glDeleteShader(v);
+              glDeleteShader(f);
+              GLint ok = 0;
+              glGetProgramiv(p, GL_LINK_STATUS, &ok);
+              if (!ok) failed = true;
+              return p;
+          }
+
+          static void MakeTex(GLuint t, int w, int h) {
+              glBindTexture(GL_TEXTURE_2D, t);
+              glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+          }
+
+          static void Resize(int w, int h, int down) {
+              if (tex[0]) { glDeleteTextures(3, tex); glDeleteFramebuffers(2, fbo); }
+              scrW = w; scrH = h; curDown = down;
+              bw = w / down; bh = h / down;
+              glGenTextures(3, tex);
+              glGenFramebuffers(2, fbo);
+              MakeTex(tex[0], w, h);
+              for (int i = 0; i < 2; i++) {
+                  MakeTex(tex[i + 1], bw, bh);
+                  glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i + 1], 0);
+                  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) failed = true;
+              }
+          }
+
+          static void Pass(GLuint target, int w, int h, GLuint prog, GLuint src) {
+              glBindFramebuffer(GL_FRAMEBUFFER, target);
+              glViewport(0, 0, w, h);
+              glUseProgram(prog);
+              glBindTexture(GL_TEXTURE_2D, src);
+              glUniform1i(glGetUniformLocation(prog, "uTex"), 0);
+              glDrawArrays(GL_TRIANGLES, 0, 3);
+          }
+
+          static float U(GLuint p, const char* n, float v) { glUniform1f(glGetUniformLocation(p, n), v); return v; }
+
+          // ---------------- Ve bloom (luu va tra lai state cua game) ----------------
+          static void Render(int w, int h) {
+              GLint prog, unit, tex0, drawFbo, readFbo = 0, vp[4], abo, vao = 0, sampler = 0, pbo = 0;
+              GLint srcRGB, dstRGB, srcA, dstA, eqRGB, eqA;
+              GLint aOn, aSize, aType, aNorm, aStride, aBuf;
+              void* aPtr;
+              GLboolean mask[4];
+              const GLenum caps[] = {GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE, GL_SCISSOR_TEST, GL_STENCIL_TEST};
+              GLboolean capOn[5];
+
+              glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+              glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+              glActiveTexture(GL_TEXTURE0);
+              glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+              glGetIntegerv(GL_FRAMEBUFFER_BINDING, &drawFbo);
+              glGetIntegerv(GL_VIEWPORT, vp);
+              glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &abo);
+              glGetIntegerv(GL_BLEND_SRC_RGB, &srcRGB);
+              glGetIntegerv(GL_BLEND_DST_RGB, &dstRGB);
+              glGetIntegerv(GL_BLEND_SRC_ALPHA, &srcA);
+              glGetIntegerv(GL_BLEND_DST_ALPHA, &dstA);
+              glGetIntegerv(GL_BLEND_EQUATION_RGB, &eqRGB);
+              glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &eqA);
+              glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+              for (int i = 0; i < 5; i++) { capOn[i] = glIsEnabled(caps[i]); glDisable(caps[i]); }
+              if (bindVao) { glGetIntegerv(0x85B5 /*VAO*/, &vao); bindVao(0); }
+              if (es3) {
+                  glGetIntegerv(0x8CAA /*READ_FBO*/, &readFbo);
+                  glGetIntegerv(0x88EF /*UNPACK_PBO*/, &pbo);
+                  glBindBuffer(0x88EC, 0);
+                  if (bindSampler) { glGetIntegerv(0x8919, &sampler); bindSampler(0, 0); }
+              }
+              glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &aOn);
+              glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_SIZE, &aSize);
+              glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_TYPE, &aType);
+              glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &aNorm);
+              glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &aStride);
+              glGetVertexAttribiv(0, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &aBuf);
+              glGetVertexAttribPointerv(0, GL_VERTEX_ATTRIB_ARRAY_POINTER, &aPtr);
+
+              if (!pBright) { pBright = Link(FS_BRIGHT); pBlur = Link(FS_BLUR); pComp = Link(FS_COMP); }
+              int down = (int)cfg.downscale;
+              if (w != scrW || h != scrH || down != curDown) Resize(w, h, down);
+
+              if (!failed) {
+                  static const GLfloat tri[] = {-1, -1, 3, -1, -1, 3};
+                  glBindBuffer(GL_ARRAY_BUFFER, 0);
+                  glEnableVertexAttribArray(0);
+                  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
+                  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+                  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                  glBindTexture(GL_TEXTURE_2D, tex[0]);
+                  glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+
+                  glUseProgram(pBright);
+                  glUniform2f(glGetUniformLocation(pBright, "uTexel"), 1.0f / w, 1.0f / h);
+                  U(pBright, "uTh", cfg.threshold);
+                  U(pBright, "uKnee", cfg.knee);
+                  U(pBright, "uMask", cfg.maskHud);
+                  Pass(fbo[0], bw, bh, pBright, tex[0]);
+
+                  GLint dir = glGetUniformLocation(pBlur, "uDir");
+                  for (int i = 0; i < (int)cfg.passes; i++) {
+                      float r = cfg.radius * (i + 1);
+                      glUseProgram(pBlur);
+                      glUniform2f(dir, r / bw, 0);
+                      Pass(fbo[1], bw, bh, pBlur, tex[1]);
+                      glUniform2f(dir, 0, r / bh);
+                      Pass(fbo[0], bw, bh, pBlur, tex[2]);
+                  }
+
+                  // Tron kieu "screen" len anh goc, giu nguyen alpha
+                  if (cfg.debug < 0.5f) {
+                      glEnable(GL_BLEND);
+                      glBlendEquation(GL_FUNC_ADD);
+                      glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_COLOR, GL_ZERO, GL_ONE);
+                  }
+                  glUseProgram(pComp);
+                  U(pComp, "uInt", cfg.intensity);
+                  Pass(0, w, h, pComp, tex[1]);
+              }
+
+              // Tra lai state
+              glBindBuffer(GL_ARRAY_BUFFER, aBuf);
+              glVertexAttribPointer(0, aSize, aType, aNorm, aStride, aPtr);
+              if (aOn) glEnableVertexAttribArray(0); else glDisableVertexAttribArray(0);
+              if (bindVao) bindVao(vao);
+              glBindBuffer(GL_ARRAY_BUFFER, abo);
+              if (es3) {
+                  glBindFramebuffer(0x8CA9 /*DRAW*/, drawFbo);
+                  glBindFramebuffer(0x8CA8 /*READ*/, readFbo);
+                  glBindBuffer(0x88EC, pbo);
+                  if (bindSampler) bindSampler(0, sampler);
+              } else glBindFramebuffer(GL_FRAMEBUFFER, drawFbo);
+              glBindTexture(GL_TEXTURE_2D, tex0);
+              glActiveTexture(unit);
+              glUseProgram(prog);
+              glViewport(vp[0], vp[1], vp[2], vp[3]);
+              glBlendFuncSeparate(srcRGB, dstRGB, srcA, dstA);
+              glBlendEquationSeparate(eqRGB, eqA);
+              glColorMask(mask[0], mask[1], mask[2], mask[3]);
+              for (int i = 0; i < 5; i++) if (capOn[i]) glEnable(caps[i]); else glDisable(caps[i]);
+          }
+
+          // ---------------- Hook ----------------
+          DECL_HOOK(EGLBoolean, SwapBuffers, EGLDisplay dpy, EGLSurface surf) {
+              static unsigned frame = 0;
+              if (frame++ % 60 == 0) LoadCfg();
+              EGLContext now = eglGetCurrentContext();
+              if (now != ctx && now != EGL_NO_CONTEXT) {  // context moi: ID cu khong con hop le
+                  ctx = now;
+                  pBright = pBlur = pComp = 0;
+                  tex[0] = tex[1] = tex[2] = fbo[0] = fbo[1] = 0;
+                  scrW = scrH = 0;
+                  failed = false;
+                  const char* ver = (const char*)glGetString(GL_VERSION);
+                  es3 = ver && strstr(ver, "OpenGL ES 3");
+                  bindVao = (BindVaoFn)eglGetProcAddress(es3 ? "glBindVertexArray" : "glBindVertexArrayOES");
+                  const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+                  if (!es3 && !(ext && strstr(ext, "GL_OES_vertex_array_object"))) bindVao = nullptr;
+                  bindSampler = es3 ? (BindSamplerFn)eglGetProcAddress("glBindSampler") : nullptr;
+              }
+              EGLint w = 0, h = 0;
+              eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
+              eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
+              if (cfg.enabled > 0.5f && !failed && now != EGL_NO_CONTEXT && w > 0 && h > 0) Render(w, h);
+              return SwapBuffers(dpy, surf);
+          }
+
+          extern "C" void OnModLoad() {
+              char pkg[128] = "com.rockstargames.gtasa";
+              FILE* f = fopen("/proc/self/cmdline", "r");
+              if (f) { if (!fgets(pkg, sizeof(pkg), f)) LOG("cmdline rong"); fclose(f); }
+              snprintf(iniPath, sizeof(iniPath), "/sdcard/Android/data/%s/mods/SABloom.ini", pkg);
+              LoadCfg();
+              void* egl = dlopen("libEGL.so", RTLD_NOW);
+              void* fn = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
+              if (!fn) { LOG("Khong tim thay eglSwapBuffers"); return; }
+              HOOK(SwapBuffers, fn);
+              LOG("Da hook eglSwapBuffers, config: %s", iniPath);
+          }
+          SABLOOM_EOF
+          cat > Android.mk <<'SABLOOM_EOF'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := SABloom
+          LOCAL_SRC_FILES := main.cpp $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/mod/logger.cpp))
+          LOCAL_C_INCLUDES += $(LOCAL_PATH) $(LOCAL_PATH)/include
+          LOCAL_CPPFLAGS += -std=c++17 -O2
+          LOCAL_LDLIBS := -llog -lEGL -lGLESv2 -ldl
+          LOCAL_LDFLAGS += -Wl,-z,max-page-size=16384
+          include $(BUILD_SHARED_LIBRARY)
+          SABLOOM_EOF
+          cat > Application.mk <<'SABLOOM_EOF'
+          APP_ABI := armeabi-v7a arm64-v8a
+          APP_PLATFORM := android-21
+          APP_STL := c++_static
+          APP_OPTIM := release
+          SABLOOM_EOF
+      - name: Lay header AML
+        run: |
+          git clone --depth 1 https://github.com/RusJJ/AndroidModLoader /tmp/aml
+          cp -r /tmp/aml/mod .
+          cp -r /tmp/aml/include . || true
+      - name: Build
+        run: $ANDROID_NDK_LATEST_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SABloom
+          path: libs/
